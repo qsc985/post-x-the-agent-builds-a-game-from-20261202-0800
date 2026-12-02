@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Meteor Dodge — one prompt, one game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #050510; height: 100%; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 18px 28px; pointer-events: none;
+    font-family: "DejaVu Sans", Arial, sans-serif; color: #fff;
+    text-shadow: 0 2px 8px rgba(0,0,0,.8);
+  }
+  #score { font-size: 52px; font-weight: 800; }
+  #score small { font-size: 20px; font-weight: 400; opacity: .8; display: block; letter-spacing: 4px; }
+  #lives { font-size: 40px; letter-spacing: 6px; }
+  #timer { font-size: 52px; font-weight: 800; }
+  #timer small { font-size: 20px; font-weight: 400; opacity: .8; display: block; letter-spacing: 4px; text-align: right; }
+  #banner {
+    position: fixed; left: 0; right: 0; top: 42%; text-align: center;
+    font-family: "DejaVu Sans", Arial, sans-serif; color: #fff;
+    font-size: 64px; font-weight: 800; letter-spacing: 2px;
+    text-shadow: 0 4px 24px rgba(0,0,0,.9); pointer-events: none; display: none;
+  }
+  #banner small { display: block; font-size: 28px; font-weight: 400; margin-top: 12px; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud">
+  <div id="lives">♥♥♥</div>
+  <div id="score"><small>SCORE</small><span id="scoreNum">0</span></div>
+  <div id="timer"><small>TIME LEFT</small><span id="timeNum">30</span>s</div>
+</div>
+<div id="banner"></div>
+<script>
+(function () {
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+  var W, H;
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  var params = new URLSearchParams(location.search);
+  var AUTOPLAY = params.get('autoplay') === '1';
+
+  // --- game state ---
+  var ship = { x: 0, y: 0, w: 64, h: 46, vx: 0 };
+  ship.x = W / 2; ship.y = H - 110;
+  var meteors = [], coins = [], parts = [], stars = [];
+  var score = 0, lives = 3, timeLeft = 30, over = false, started = false;
+  var keys = {};
+  var spawnT = 0, coinT = 0, last = performance.now();
+
+  for (var i = 0; i < 90; i++) {
+    stars.push({ x: Math.random() * W, y: Math.random() * H, r: Math.random() * 1.8 + 0.4, s: Math.random() * 12 + 4 });
+  }
+
+  function showBanner(main, sub) {
+    var b = document.getElementById('banner');
+    b.innerHTML = main + (sub ? '<small>' + sub + '</small>' : '');
+    b.style.display = 'block';
+    setTimeout(function () { b.style.display = 'none'; }, 2200);
+  }
+
+  function start() {
+    if (started) return;
+    started = true;
+    showBanner('☄️ METEOR DODGE', 'dodge the rocks · grab the coins · survive 30 seconds');
+  }
+
+  function spawnMeteor() {
+    var r = 18 + Math.random() * 26;
+    meteors.push({
+      x: 40 + Math.random() * (W - 80), y: -r - 10, r: r,
+      vy: 240 + Math.random() * 260 + (30 - timeLeft) * 8,
+      vx: (Math.random() - 0.5) * 90, rot: Math.random() * Math.PI * 2, vr: (Math.random() - 0.5) * 3
+    });
+  }
+  function spawnCoin() {
+    coins.push({ x: 40 + Math.random() * (W - 80), y: -20, r: 16, vy: 230 + Math.random() * 110, bob: Math.random() * 6 });
+  }
+  function burst(x, y, color, n) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * Math.PI * 2, sp = 80 + Math.random() * 260;
+      parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0.5 + Math.random() * 0.4, color: color, r: 2 + Math.random() * 4 });
+    }
+  }
+
+  function hit(a, b) {
+    var dx = a.x - b.x, dy = a.y - b.y;
+    return dx * dx + dy * dy < (a.r + b.r * 0.55) * (a.r + b.r * 0.55);
+  }
+
+  function endGame(msg, sub) {
+    over = true;
+    showBanner(msg, sub);
+    document.getElementById('banner').style.display = 'block';
+  }
+
+  function update(dt) {
+    if (over) return;
+    timeLeft -= dt;
+    if (timeLeft <= 0) { timeLeft = 0; endGame('TIME UP!', 'final score: ' + score + ' — one prompt, one game'); return; }
+
+    // ship steering
+    var target = null;
+    if (AUTOPLAY) {
+      // dodge only a meteor actually about to hit, else chase the lowest coin
+      var dodgeX = null;
+      for (var j = 0; j < meteors.length; j++) {
+        var m = meteors[j];
+        var tHit = (ship.y - m.y) / m.vy;
+        if (tHit > 0 && tHit < 0.9) {
+          var px = m.x + m.vx * tHit;
+          if (Math.abs(px - ship.x) < m.r + 48) {
+            dodgeX = px < ship.x ? px + m.r + 95 : px - m.r - 95;
+            break;
+          }
+        }
+      }
+      if (dodgeX !== null) {
+        target = dodgeX;
+      } else {
+        var best = null;
+        for (var i = 0; i < coins.length; i++) {
+          if (!best || coins[i].y > best.y) best = coins[i];
+        }
+        target = best ? best.x : W / 2;
+      }
+    } else {
+      if (keys['ArrowLeft'] || keys['a']) target = ship.x - 420 * dt;
+      if (keys['ArrowRight'] || keys['d']) target = ship.x + 420 * dt;
+    }
+    if (target !== null) {
+      if (AUTOPLAY) {
+        var d = target - ship.x;
+        ship.x += Math.max(-560 * dt, Math.min(560 * dt, d));
+      } else {
+        ship.x = Math.max(40, Math.min(W - 40, target));
+      }
+    }
+    ship.x = Math.max(40, Math.min(W - 40, ship.x));
+
+    spawnT -= dt; coinT -= dt;
+    if (spawnT <= 0) { spawnMeteor(); spawnT = 0.28 + Math.random() * 0.3; }
+    if (coinT <= 0) { spawnCoin(); coinT = 0.35 + Math.random() * 0.4; }
+
+    for (var k = meteors.length - 1; k >= 0; k--) {
+      var m2 = meteors[k];
+      m2.y += m2.vy * dt; m2.x += m2.vx * dt; m2.rot += m2.vr * dt;
+      if (m2.y - m2.r > H) { meteors.splice(k, 1); continue; }
+      if (hit({ x: ship.x, y: ship.y, r: 26 }, m2)) {
+        meteors.splice(k, 1);
+        lives--;
+        burst(ship.x, ship.y, '#ff5a3c', 26);
+        document.getElementById('lives').textContent = '♥'.repeat(Math.max(0, lives)) + '♡'.repeat(Math.max(0, 3 - lives));
+        if (lives <= 0) { endGame('SHIP DOWN!', 'final score: ' + score + ' — one prompt, one game'); return; }
+      }
+    }
+    for (var c = coins.length - 1; c >= 0; c--) {
+      var cn = coins[c];
+      cn.y += cn.vy * dt; cn.bob += dt * 6;
+      if (cn.y - cn.r > H) { coins.splice(c, 1); continue; }
+      if (hit({ x: ship.x, y: ship.y, r: 44 }, cn)) {
+        coins.splice(c, 1);
+        score += 10;
+        burst(cn.x, cn.y, '#ffd23c', 14);
+        document.getElementById('scoreNum').textContent = score;
+      }
+    }
+    for (var p = parts.length - 1; p >= 0; p--) {
+      var pt = parts[p];
+      pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.life -= dt;
+      if (pt.life <= 0) parts.splice(p, 1);
+    }
+    document.getElementById('timeNum').textContent = Math.ceil(timeLeft);
+  }
+
+  function drawMeteor(m) {
+    ctx.save();
+    ctx.translate(m.x, m.y); ctx.rotate(m.rot);
+    ctx.fillStyle = '#8a5a3b';
+    ctx.beginPath();
+    for (var i = 0; i < 9; i++) {
+      var a = (i / 9) * Math.PI * 2, rr = m.r * (0.78 + (i % 3) * 0.14);
+      ctx[i === 0 ? 'moveTo' : 'lineTo'](Math.cos(a) * rr, Math.sin(a) * rr);
+    }
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,120,60,0.85)';
+    ctx.beginPath(); ctx.arc(-m.r * 0.25, -m.r * 0.2, m.r * 0.28, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(m.r * 0.35, m.r * 0.3, m.r * 0.18, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function draw() {
+    // space
+    var g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#070718'); g.addColorStop(0.6, '#0d0d2b'); g.addColorStop(1, '#1a0b2e');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#fff';
+    for (var i = 0; i < stars.length; i++) {
+      var s = stars[i];
+      s.y += s.s * 0.016;
+      if (s.y > H) { s.y = -2; s.x = Math.random() * W; }
+      ctx.globalAlpha = 0.35 + (s.r / 2.2) * 0.6;
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // coins
+    for (var c = 0; c < coins.length; c++) {
+      var cn = coins[c];
+      ctx.save(); ctx.translate(cn.x, cn.y);
+      ctx.fillStyle = '#ffd23c';
+      ctx.beginPath(); ctx.arc(0, 0, cn.r, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#b8860b';
+      ctx.font = 'bold 22px "DejaVu Sans", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('★', 0, 1);
+      ctx.restore();
+    }
+    // meteors
+    for (var m = 0; m < meteors.length; m++) drawMeteor(meteors[m]);
+    // particles
+    for (var p = 0; p < parts.length; p++) {
+      var pt = parts[p];
+      ctx.globalAlpha = Math.max(0, pt.life * 2);
+      ctx.fillStyle = pt.color;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    // ship
+    if (!over) {
+      ctx.save(); ctx.translate(ship.x, ship.y);
+      // flame
+      var fl = 18 + Math.random() * 14;
+      ctx.fillStyle = '#ff9a3c';
+      ctx.beginPath(); ctx.moveTo(-10, 24); ctx.lineTo(0, 24 + fl); ctx.lineTo(10, 24); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#37e0ff';
+      ctx.beginPath(); ctx.moveTo(0, -26); ctx.lineTo(24, 20); ctx.lineTo(10, 12); ctx.lineTo(-10, 12); ctx.lineTo(-24, 20); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#e8fbff';
+      ctx.beginPath(); ctx.arc(0, -4, 8, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function frame(now) {
+    var dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (started) update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener('keydown', function (e) { keys[e.key] = true; if (!started) start(); });
+  window.addEventListener('keyup', function (e) { keys[e.key] = false; });
+  window.addEventListener('pointermove', function (e) { if (!AUTOPLAY) ship.x = e.clientX; });
+  window.addEventListener('pointerdown', function () { start(); });
+
+  start();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
